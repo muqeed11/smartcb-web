@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AuthExpiredError, ensureFreshToken, signIn, type Session } from '../auth/googleAuth'
-import { getCachedBook, listCachedBooks, saveCachedBook, type CachedBook } from '../db/localDb'
+import { cacheDownloadedBook, cachedWorkbook, getCachedBook, listCachedBooks, saveSheetRows, type CachedBook } from '../db/localDb'
+import { createBookSync } from '../drive/bookSync'
 import {
   createBook,
   downloadBook,
@@ -13,12 +14,9 @@ import {
 } from '../drive/driveApi'
 import { pickWorkbooks } from '../drive/picker'
 import {
-  bytesToArrayBuffer,
   formatDateTime,
-  listSheetNames,
   parseWorkbook,
   recomputeBalances,
-  serializeWorkbook,
   type LedgerRow,
 } from '../ledger/excel'
 
@@ -89,17 +87,11 @@ async function loadPickedBooks(token: string, email: string): Promise<DriveBook[
   return books
 }
 
-function withXlsx(name: string): string {
-  const trimmed = name.trim() || 'Cash Book'
-  return /\.(xlsx|xls)$/i.test(trimmed) ? trimmed.replace(/\.xls$/i, '.xlsx') : `${trimmed}.xlsx`
-}
-
 export function useCashBook(session: Session | null, onAuthExpired?: () => void) {
   const email = session?.email
   const initialCatalog = email ? loadCatalog(email) : null
 
   const [books, setBooks] = useState<DriveBook[]>(initialCatalog?.books ?? [])
-  const [folderId, setFolderId] = useState<string | null>(initialCatalog?.folderId ?? null)
   const [activeId, setActiveId] = useState<string | null>(null)
   const [lastBookId, setLastBookId] = useState<string | null>(() =>
     email ? localStorage.getItem(lastBookKey(email)) : null,
@@ -115,22 +107,23 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
   const [activeSheet, setActiveSheet] = useState<string | null>(null)
 
   const rowsRef = useRef<LedgerRow[]>([])
-  const booksRef = useRef<DriveBook[]>([])
-  const folderRef = useRef<string | null>(null)
+  const booksRef = useRef<DriveBook[]>(initialCatalog?.books ?? [])
+  const folderRef = useRef<string | null>(initialCatalog?.folderId ?? null)
   const activeRef = useRef<string | null>(null)
   const sheetRef = useRef<string | null>(null)
-  const sheetsRef = useRef<string[]>([])
-  const sourceRef = useRef<ArrayBuffer | null>(null)
-  const timerRef = useRef<number | null>(null)
+  const currentBookRef = useRef<CachedBook | null>(null)
+  const timersRef = useRef(new Map<string, number>())
+  const selectionRef = useRef(0)
+  const mountedRef = useRef(true)
+  const [syncBook] = useState(() => createBookSync(async (snapshot) => {
+      const fresh = await ensureFreshToken()
+      if (fresh.email !== snapshot.userEmail) throw new AuthExpiredError()
+      await uploadBook(fresh.accessToken, snapshot.fileId, snapshot.name, snapshot.rows,
+        snapshot.workbook, snapshot.sheetName ?? 'Ledger', snapshot.mimeType)
+    }))
   const onAuthExpiredRef = useRef(onAuthExpired)
 
-  rowsRef.current = rows
-  booksRef.current = books
-  folderRef.current = folderId
-  activeRef.current = activeId
-  sheetRef.current = activeSheet
-  sheetsRef.current = sheets
-  onAuthExpiredRef.current = onAuthExpired
+  useEffect(() => { onAuthExpiredRef.current = onAuthExpired }, [onAuthExpired])
 
   const rememberBook = useCallback((email: string, fileId: string) => {
     localStorage.setItem(lastBookKey(email), fileId)
@@ -146,68 +139,48 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
     return false
   }, [])
 
-  const persistLocal = useCallback(
-    async (fileId: string, nextRows: LedgerRow[], dirty: boolean, lastSyncedAt: number | null) => {
-      const email = session?.email
-      const folder = folderRef.current
-      const book = booksRef.current.find((item) => item.id === fileId)
-      if (!email || !folder || !book) return
-      await saveCachedBook({
-        fileId,
-        userEmail: email,
-        name: book.name,
-        folderId: folder,
-        rows: nextRows,
-        dirty,
-        lastSyncedAt,
-        sheetName: sheetRef.current ?? undefined,
-        sheets: sheetsRef.current,
-      })
-    },
-    [session?.email],
-  )
-
-  const pushToDrive = useCallback(async (interactive = false): Promise<boolean> => {
-    const fileId = activeRef.current
-    if (!fileId || !navigator.onLine) {
-      if (!navigator.onLine) setSyncStatus('offline')
+  const pushToDrive = useCallback(async (fileId: string, interactive = false): Promise<boolean> => {
+    if (!email || !navigator.onLine) {
+      if (activeRef.current === fileId) setSyncStatus('offline')
       return false
     }
-    setSyncStatus('syncing')
-    setSyncError(null)
+    const isActive = () => mountedRef.current && activeRef.current === fileId
+    if (isActive()) {
+      setSyncStatus('syncing')
+      setSyncError(null)
+    }
     try {
       const fresh = await ensureFreshToken({ interactive })
-      const book = booksRef.current.find((item) => item.id === fileId)
-      if (!book) return false
-      sourceRef.current = await uploadBook(
-        fresh.accessToken,
-        fileId,
-        book.name,
-        rowsRef.current,
-        sourceRef.current,
-        sheetRef.current ?? 'Ledger',
-        book.mimeType,
-      )
-      await persistLocal(fileId, rowsRef.current, false, Date.now())
-      setSyncStatus('synced')
-      setAuthExpired(false)
+      if (fresh.email !== email) throw new AuthExpiredError()
+      const synced = await syncBook(email, fileId)
+      if (isActive()) {
+        const latest = await getCachedBook(email, fileId)
+        if (isActive()) {
+          setSyncStatus(latest?.dirty ? 'local' : synced ? 'synced' : 'idle')
+          setAuthExpired(false)
+        }
+      }
       return true
     } catch (error) {
+      if (!mountedRef.current) return false
       if (handleAuthError(error)) {
-        setSyncStatus('offline')
+        if (isActive()) setSyncStatus('offline')
         return false
       }
-      setSyncStatus('error')
-      setSyncError(error instanceof Error ? error.message : 'Could not sync to Drive')
+      if (isActive()) {
+        setSyncStatus('error')
+        setSyncError(error instanceof Error ? error.message : 'Could not sync to Drive')
+      }
       return false
     }
-  }, [handleAuthError, persistLocal])
+  }, [email, handleAuthError, syncBook])
 
-  const scheduleSync = useCallback(() => {
-    if (timerRef.current) window.clearTimeout(timerRef.current)
-    timerRef.current = window.setTimeout(() => {
-      void pushToDrive()
-    }, 1500)
+  const scheduleSync = useCallback((fileId: string) => {
+    window.clearTimeout(timersRef.current.get(fileId))
+    timersRef.current.set(fileId, window.setTimeout(() => {
+      timersRef.current.delete(fileId)
+      void pushToDrive(fileId)
+    }, 1500))
   }, [pushToDrive])
 
   const applyCachedLedger = useCallback((cached: CachedBook) => {
@@ -216,61 +189,36 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
     setSheets(names)
     setActiveSheet(sheet)
     sheetRef.current = sheet
+    currentBookRef.current = cached
+    rowsRef.current = cached.rows
     setRows(cached.rows)
-    sourceRef.current = bytesToArrayBuffer(serializeWorkbook(cached.rows, null, sheet))
-    setSyncStatus(cached.dirty ? 'local' : 'offline')
+    setSyncError(null)
+    setSyncStatus(cached.dirty ? 'local' : navigator.onLine ? 'synced' : 'offline')
     if (cached.folderId) {
-      setFolderId(cached.folderId)
       folderRef.current = cached.folderId
     }
   }, [])
 
   const loadBook = useCallback(
-    async (token: string, email: string, book: DriveBook) => {
-      const cached = await getCachedBook(book.id)
-      if (cached?.userEmail === email) applyCachedLedger(cached)
-
+    async (token: string, email: string, book: DriveBook, selection: number) => {
+      const cached = await getCachedBook(email, book.id)
+      const folder = folderRef.current ?? ''
+      if (!book.mimeType) book = await getBook(token, book.id)
       const buffer = await downloadBook(token, book.id, book.mimeType)
-      const names = listSheetNames(buffer)
-      const preferred =
-        (cached?.sheetName && names.includes(cached.sheetName) ? cached.sheetName : null) ??
-        names.find((name) => parseWorkbook(buffer, name).length > 0) ??
-        names[0] ??
-        'Ledger'
-      setSheets(names)
-      setActiveSheet(preferred)
-      sheetRef.current = preferred
-
-      if (cached?.dirty && cached.userEmail === email) {
-        setRows(cached.rows)
-        sourceRef.current = bytesToArrayBuffer(serializeWorkbook(cached.rows, buffer, preferred))
-        setSyncStatus('local')
-        scheduleSync()
-        return
+      const next = await cacheDownloadedBook(email, book, folder, buffer, cached?.revision)
+      if (mountedRef.current && selectionRef.current === selection && activeRef.current === book.id) {
+        // Keep the selected worksheet if the user changed tabs during this download.
+        const name = sheetRef.current
+        applyCachedLedger(name && next.sheets?.includes(name)
+          ? { ...next, sheetName: name, rows: parseWorkbook(cachedWorkbook(next), name) } : next)
+        setAuthExpired(false)
       }
-
-      const parsed = parseWorkbook(buffer, preferred)
-      sourceRef.current = buffer
-      setRows(parsed)
-      await saveCachedBook({
-        fileId: book.id,
-        userEmail: email,
-        name: book.name,
-        folderId: folderRef.current ?? '',
-        rows: parsed,
-        dirty: false,
-        lastSyncedAt: Date.now(),
-        sheetName: preferred,
-        sheets: names,
-      })
-      setSyncStatus('synced')
-      setAuthExpired(false)
+      if (next.dirty && mountedRef.current) scheduleSync(book.id)
     },
     [applyCachedLedger, scheduleSync],
   )
 
   const rememberCatalog = useCallback((email: string, folder: string, listed: DriveBook[]) => {
-    setFolderId(folder)
     folderRef.current = folder
     setBooks(listed)
     booksRef.current = listed
@@ -283,7 +231,6 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
     setLastBookId(localStorage.getItem(lastBookKey(email)))
     const catalog = loadCatalog(email)
     if (catalog) {
-      setFolderId(catalog.folderId)
       folderRef.current = catalog.folderId
       setBooks(catalog.books)
       booksRef.current = catalog.books
@@ -292,9 +239,8 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
     const cached = await listCachedBooks(email)
     if (cached.length === 0) return false
     const folder = cached.find((item) => item.folderId)?.folderId ?? ''
-    const listed = cached.map((item) => ({ id: item.fileId, name: item.name }))
+    const listed = cached.map((item) => ({ id: item.fileId, name: item.name, mimeType: item.mimeType }))
     if (folder) {
-      setFolderId(folder)
       folderRef.current = folder
     }
     setBooks(listed)
@@ -323,11 +269,13 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
     }
     setActiveId(null)
     activeRef.current = null
+    selectionRef.current += 1
+    currentBookRef.current = null
+    rowsRef.current = []
     setRows([])
     setSheets([])
     setActiveSheet(null)
     sheetRef.current = null
-    sourceRef.current = null
     setLoadError(null)
     const hadCache = await hydrateLocal(email)
     setListing(!hadCache)
@@ -344,16 +292,28 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
   }, [email, handleAuthError, hydrateLocal, refreshFromDrive])
 
   useEffect(() => {
+    mountedRef.current = true
     void bootstrap()
+    const timers = timersRef.current
     return () => {
-      if (timerRef.current) window.clearTimeout(timerRef.current)
+      mountedRef.current = false
+      selectionRef.current += 1
+      for (const timer of timers.values()) window.clearTimeout(timer)
+      timers.clear()
     }
   }, [bootstrap])
 
   useEffect(() => {
-    const onOnline = () => {
-      if (activeRef.current) void pushToDrive()
+    const resumePending = async () => {
+      if (!email || !navigator.onLine) return
+      const cached = await listCachedBooks(email)
+      if (!mountedRef.current) return
+      for (const book of cached) {
+        if (book.dirty && book.workbook) void pushToDrive(book.fileId)
+      }
     }
+    const onOnline = () => { void resumePending() }
+    void resumePending()
     const onOffline = () => setSyncStatus('offline')
     window.addEventListener('online', onOnline)
     window.addEventListener('offline', onOffline)
@@ -361,33 +321,48 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
       window.removeEventListener('online', onOnline)
       window.removeEventListener('offline', onOffline)
     }
-  }, [pushToDrive])
+  }, [email, pushToDrive])
 
   const selectBook = useCallback(
     async (fileId: string) => {
       if (!session) return
       const book = booksRef.current.find((item) => item.id === fileId)
       if (!book) return
+      const selection = ++selectionRef.current
       setActiveId(fileId)
       activeRef.current = fileId
+      currentBookRef.current = null
+      rowsRef.current = []
+      sheetRef.current = null
+      setRows([])
+      setSheets([])
+      setActiveSheet(null)
+      setSyncStatus('idle')
+      setSyncError(null)
+      setLoading(true)
       setLoadError(null)
-      const cached = await getCachedBook(fileId)
+      const cached = await getCachedBook(session.email, fileId)
+      const isCurrent = () => mountedRef.current && selectionRef.current === selection
+      if (!isCurrent()) return
       const hasCache = cached?.userEmail === session.email
       if (hasCache && cached) applyCachedLedger(cached)
       setLoading(!hasCache)
       try {
         const fresh = await ensureFreshToken({ interactive: true })
-        await loadBook(fresh.accessToken, fresh.email, book)
+        if (fresh.email !== session.email) throw new AuthExpiredError()
+        await loadBook(fresh.accessToken, fresh.email, book, selection)
+        if (!isCurrent()) return
         rememberBook(session.email, fileId)
         setAuthExpired(false)
       } catch (error) {
+        if (!isCurrent()) return
         if (hasCache) {
           if (!handleAuthError(error)) {
             setSyncStatus('error')
             setSyncError(error instanceof Error ? error.message : 'Could not refresh this sheet')
           }
           rememberBook(session.email, fileId)
-          if (cached?.dirty) scheduleSync()
+          if (cached?.dirty && cached.workbook) scheduleSync(fileId)
           return
         }
         if (handleAuthError(error)) {
@@ -399,7 +374,7 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
         setActiveId(null)
         activeRef.current = null
       } finally {
-        setLoading(false)
+        if (isCurrent()) setLoading(false)
       }
     },
     [applyCachedLedger, handleAuthError, loadBook, rememberBook, scheduleSync, session],
@@ -410,9 +385,8 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
       if (!session) return
       const fresh = await ensureFreshToken({ interactive: true })
       const folder = folderRef.current ?? (await findOrCreateFolder(fresh.accessToken))
-      setFolderId(folder)
       folderRef.current = folder
-      const created = await createBook(fresh.accessToken, folder, withXlsx(rawName))
+      const created = await createBook(fresh.accessToken, folder, rawName)
       const listed = mergeBooks(booksRef.current, [created])
       rememberCatalog(fresh.email, folder, listed)
       await selectBook(created.id)
@@ -434,11 +408,14 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
   const closeBook = useCallback(() => {
     setActiveId(null)
     activeRef.current = null
+    selectionRef.current += 1
+    currentBookRef.current = null
+    rowsRef.current = []
+    setLoading(false)
     setRows([])
     setSheets([])
     setActiveSheet(null)
     sheetRef.current = null
-    sourceRef.current = null
     setSyncStatus('idle')
     setSyncError(null)
     setLoadError(null)
@@ -447,34 +424,40 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
   const selectSheet = useCallback(
     async (name: string) => {
       const fileId = activeRef.current
-      if (!fileId || !sourceRef.current || name === sheetRef.current) return
-      sourceRef.current = bytesToArrayBuffer(
-        serializeWorkbook(rowsRef.current, sourceRef.current, sheetRef.current ?? 'Ledger'),
-      )
-      await persistLocal(fileId, rowsRef.current, true, null)
-      const uploaded = await pushToDrive(true)
+      if (!email || !fileId || name === sheetRef.current) return
+      const selection = selectionRef.current
+      const cached = await getCachedBook(email, fileId)
+      if (!cached || selectionRef.current !== selection || !cached.sheets?.includes(name)) return
+      if (!cached.workbook && name !== cached.sheetName) {
+        setSyncError('Reconnect to load all worksheets before switching tabs')
+        return
+      }
       setActiveSheet(name)
       sheetRef.current = name
-      const parsed = parseWorkbook(sourceRef.current, name)
+      const parsed = parseWorkbook(cachedWorkbook(cached), name)
+      currentBookRef.current = { ...cached, sheetName: name, rows: parsed }
+      rowsRef.current = parsed
       setRows(parsed)
-      await persistLocal(fileId, parsed, !uploaded, uploaded ? Date.now() : null)
     },
-    [persistLocal, pushToDrive],
+    [email],
   )
 
   const commitRows = useCallback(
     async (next: LedgerRow[]) => {
       const fileId = activeRef.current
-      if (!fileId) return
-      setRows(next)
-      sourceRef.current = bytesToArrayBuffer(
-        serializeWorkbook(next, sourceRef.current, sheetRef.current ?? 'Ledger'),
-      )
-      setSyncStatus(navigator.onLine ? 'local' : 'offline')
-      await persistLocal(fileId, next, true, null)
-      scheduleSync()
+      const sheetName = sheetRef.current
+      if (!email || !fileId || !sheetName || !currentBookRef.current) return
+      const selection = selectionRef.current
+      const saved = await saveSheetRows(email, fileId, sheetName, next)
+      if (selectionRef.current === selection && sheetRef.current === sheetName) {
+        rowsRef.current = next
+        setRows(next)
+        currentBookRef.current = saved
+        setSyncStatus(navigator.onLine ? 'local' : 'offline')
+      }
+      scheduleSync(fileId)
     },
-    [persistLocal, scheduleSync],
+    [email, scheduleSync],
   )
 
   const addEntry = useCallback(
@@ -526,11 +509,14 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
     }
     setAuthExpired(false)
     const fresh = await refreshFromDrive(false)
+    if (fresh.email !== email) throw new AuthExpiredError()
     const fileId = activeRef.current
-    if (!fileId) return
     const book = booksRef.current.find((item) => item.id === fileId)
-    if (book) await loadBook(fresh.accessToken, fresh.email, book)
-  }, [email, loadBook, refreshFromDrive])
+    if (book) await loadBook(fresh.accessToken, fresh.email, book, selectionRef.current)
+    for (const cached of await listCachedBooks(email)) {
+      if (cached.dirty && cached.workbook) void pushToDrive(cached.fileId)
+    }
+  }, [email, loadBook, pushToDrive, refreshFromDrive])
 
   return {
     books,
@@ -553,7 +539,7 @@ export function useCashBook(session: Session | null, onAuthExpired?: () => void)
     addEntry,
     updateLatest,
     reconnect,
-    retrySync: () => pushToDrive(true),
+    retrySync: () => activeRef.current ? pushToDrive(activeRef.current, true) : Promise.resolve(false),
     reload: bootstrap,
   }
 }

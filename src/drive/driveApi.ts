@@ -176,7 +176,7 @@ export async function createBook(
 ): Promise<DriveBook> {
   const bytes = serializeWorkbook(rows)
   const { body, contentType } = multipartBody(
-    { name, mimeType: XLSX_MIME, parents: [folderId] },
+    { name: name.trim().replace(/\.(xlsx|xls)$/i, '') || 'Cash Book', mimeType: GOOGLE_SHEET_MIME, parents: [folderId] },
     bytes,
   )
   const res = await driveFetch(token, `${UPLOAD}/files?uploadType=multipart&fields=id,name,mimeType,modifiedTime`, {
@@ -197,7 +197,7 @@ export async function uploadBook(
   mimeType?: string,
 ): Promise<ArrayBuffer> {
   const bytes = serializeWorkbook(rows, previous, sheetName)
-  const metadata = isGoogleSheet(mimeType) ? { name } : { name, mimeType: XLSX_MIME }
+  const metadata = { name, mimeType: isGoogleSheet(mimeType) ? GOOGLE_SHEET_MIME : XLSX_MIME }
   const { body, contentType } = multipartBody(metadata, bytes)
   await driveFetch(token, `${UPLOAD}/files/${fileId}?uploadType=multipart`, {
     method: 'PATCH',

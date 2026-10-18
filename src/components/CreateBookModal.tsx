@@ -51,7 +51,7 @@ export function CreateBookModal({ busy = false, onClose, onCreate }: Props) {
         onClick={(event) => event.stopPropagation()}
       >
         <h2 id={titleId}>New cash book</h2>
-        <p className="modal-copy">Creates a sheet in the SmartCB folder of your Google Drive.</p>
+        <p className="modal-copy">Creates a Google Sheet in the SmartCB folder of your Google Drive.</p>
         <form onSubmit={(event) => void handleSubmit(event)}>
           <label htmlFor="book-name">Sheet name</label>
           <input

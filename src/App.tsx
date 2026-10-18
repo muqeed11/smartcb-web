@@ -33,6 +33,7 @@ export default function App() {
 
   return (
     <SignedInApp
+      key={session.email}
       session={session}
       onLogout={() => void handleLogout()}
       onSwitchAccount={() => void handleSwitch()}
@@ -85,7 +86,7 @@ function SignedInApp({ session, onLogout, onSwitchAccount, onSession }: SignedIn
     >
       <LedgerPage
         session={session}
-        bookName={activeBook?.name ?? 'Cash Book.xlsx'}
+        bookName={activeBook?.name ?? 'Cash Book'}
         sheetName={book.activeSheet}
         sheets={book.sheets}
         rows={book.rows}
