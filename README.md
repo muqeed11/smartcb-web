@@ -1,6 +1,6 @@
 # SmartCB
 
-Local-first cash book in the browser. Sign in with Gmail, open an Excel workbook or Google Sheet, then add cash or expenses. Entries save on this device first and sync back to that spreadsheet.
+Local-first cash book in the browser. Sign in with Gmail, open an Excel workbook or Google Sheet, then add cash or expenses. Entries save on this device first and sync back to that spreadsheet when you click **Sync**.
 
 **Live:** [https://muqeed11.github.io/smartcb-web/](https://muqeed11.github.io/smartcb-web/)
 
@@ -13,15 +13,17 @@ Local-first cash book in the browser. Sign in with Gmail, open an Excel workbook
 3. Open a sheet from the list, create **+ New CB**, or choose **From Drive**.
 4. Review cash in / cash out, then add cash or expenses.
 
-## Local copies and background sync
+## Local copies and manual sync
 
 **+ New CB** creates a native Google Sheet in the SmartCB folder. Existing Excel files remain supported.
 
-Each account and Drive file has its own IndexedDB cache containing the complete workbook, including every worksheet. Editing a worksheet saves that file locally before scheduling its own 1.5-second sync timer. Switching files or worksheet tabs does not redirect a pending update.
+Each account and Drive file has its own IndexedDB cache containing the complete workbook, including every worksheet. Adding or editing entries saves the workbook locally. Open the workbook and click **Sync** to send its pending changes to Drive.
 
-Uploads read a saved file snapshot and run sequentially per file (also across browser tabs where Web Locks are available). A completed upload only clears the dirty flag for the revision it uploaded; newer edits are uploaded next. Late downloads cannot replace newer local revisions. Pending cached files resume syncing at startup, on reconnect, and when the browser comes online, including files that are no longer open.
+Uploads read a saved file snapshot and run sequentially per file (also across browser tabs where Web Locks are available). A completed upload only clears the dirty flag for the revision it uploaded. Click **Sync** again to send edits made during an upload. Late downloads cannot replace newer local revisions.
 
 Older local caches are migrated with their pending rows intact. Since those caches stored only one worksheet, open each affected file online once to recover the complete workbook before editing or syncing it offline.
+
+The Google session is stored in this browser. Cached workbooks remain available after the Drive access token expires. Use **Sync** or **Reconnect** to renew access when needed.
 
 Run the cache, sync race, navigation, and creation regression tests with `npm test`.
 

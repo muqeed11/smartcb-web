@@ -23,7 +23,7 @@ type Props = {
   onAddEntry: (entry: EntryDraft) => Promise<void>
   onUpdateLatest: (entry: EntryDraft) => Promise<void>
   onReconnect: () => Promise<void>
-  onRetrySync: () => void
+  onSync: () => void
   onReload: () => void
   onLogout: () => void
   onSwitchAccount: () => void
@@ -48,13 +48,13 @@ type ModalState =
 function syncLabel(status: SyncStatus): string {
   switch (status) {
     case 'local':
-      return 'Saved locally'
+      return 'Saved locally · ready to sync'
     case 'syncing':
       return 'Syncing to Drive'
     case 'synced':
       return 'Synced'
     case 'offline':
-      return 'Offline — will sync later'
+      return 'Drive unavailable'
     case 'error':
       return 'Sync failed'
     default:
@@ -78,7 +78,7 @@ export function LedgerPage({
   onAddEntry,
   onUpdateLatest,
   onReconnect,
-  onRetrySync,
+  onSync,
   onReload,
   onLogout,
   onSwitchAccount,
@@ -155,14 +155,17 @@ export function LedgerPage({
           <article className="balance-card">
             <div className="balance-head">
               <p>Current balance</p>
-              <p className={`sync sync-${syncStatus}`}>{syncLabel(syncStatus)}</p>
+              <p role="status" className={`sync sync-${syncStatus}`}>{syncLabel(syncStatus)}</p>
             </div>
             <h1>{money(totals.balance)}</h1>
-            {syncStatus === 'error' ? (
-              <button type="button" className="btn ghost compact" onClick={onRetrySync}>
-                Retry sync
-              </button>
-            ) : null}
+            <button
+              type="button"
+              className="btn ghost compact"
+              onClick={onSync}
+              disabled={loading || !sheetName || syncStatus === 'syncing'}
+            >
+              Sync
+            </button>
             {syncError ? <p className="form-error">{syncError}</p> : null}
           </article>
           <div className="summary-row">

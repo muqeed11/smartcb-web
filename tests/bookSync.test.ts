@@ -60,7 +60,7 @@ test('isolates accounts, files and every worksheet, including offline tab edits'
   expect((await getCachedBook(email, 'a'))?.dirtySheets).toEqual(['First', 'Second'])
 })
 
-test('serializes uploads and uploads newer edits again without clearing their dirty flag', async () => {
+test('keeps edits made during an upload pending until the next manual sync', async () => {
   await seed()
   await saveSheetRows(email, 'a', 'First', rows('version one'))
   const started = deferred(), finish = deferred()
@@ -74,6 +74,9 @@ test('serializes uploads and uploads newer edits again without clearing their di
   await saveSheetRows(email, 'a', 'Second', rows('version two'))
   finish.resolve()
   await first
+  expect(upload).toHaveBeenCalledTimes(1)
+  expect((await getCachedBook(email, 'a'))?.dirty).toBe(true)
+  await sync(email, 'a')
   expect(upload).toHaveBeenCalledTimes(2)
   const latest = await getCachedBook(email, 'a')
   expect(latest?.dirty).toBe(false)

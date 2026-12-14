@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { useCashBook } from '../src/hooks/useCashBook'
 import { db, getCachedBook } from '../src/db/localDb'
-import { ensureFreshToken, type Session } from '../src/auth/googleAuth'
+import { AuthExpiredError, ensureFreshToken, type Session } from '../src/auth/googleAuth'
 import { downloadBook, findOrCreateFolder, listBooks, uploadBook, GOOGLE_SHEET_MIME } from '../src/drive/driveApi'
 import { bytesToArrayBuffer, parseWorkbook, serializeWorkbook } from '../src/ledger/excel'
 
@@ -75,13 +75,24 @@ test('a late download for A never replaces the open book B', async () => {
   expect((await getCachedBook(session.email, 'a'))?.rows[0].description).toBe('A rows')
 })
 
-test('the debounce syncs A after switching to B and cannot mark B as synced', async () => {
+test('only uploads the open book when Sync is requested', async () => {
   await act(async () => { await api.selectBook('a') })
   await act(async () => { await api.addEntry({ description: 'A pending entry', amount: 20, kind: 'in' }) })
   await act(async () => { api.closeBook(); await api.selectBook('b') })
   const delayed = deferred<ArrayBuffer>()
   vi.mocked(uploadBook).mockImplementationOnce(async () => delayed.promise)
+  await act(async () => {
+    window.dispatchEvent(new Event('online'))
+    await api.reconnect()
+    await api.reload()
+    await api.selectBook('a')
+  })
+  expect(vi.mocked(uploadBook)).not.toHaveBeenCalled()
+  expect(api.syncStatus).toBe('local')
+  let syncing!: Promise<boolean>
+  await act(async () => { syncing = api.sync() })
   await waitFor(() => vi.mocked(uploadBook).mock.calls.length === 1)
+  await act(async () => { api.closeBook(); await api.selectBook('b') })
   const upload = vi.mocked(uploadBook).mock.calls[0]
   expect(upload[1]).toBe('a')
   expect(upload[3].at(-1)?.description).toBe('A pending entry')
@@ -89,11 +100,46 @@ test('the debounce syncs A after switching to B and cannot mark B as synced', as
   expect(api.rows[0].description).toBe('b')
   await act(async () => { await api.addEntry({ description: 'B pending entry', amount: 30, kind: 'out' }) })
   expect(api.syncStatus).toBe('local')
-  await act(async () => { delayed.resolve(buffer('A uploaded')) })
+  await act(async () => { delayed.resolve(buffer('A uploaded')); await syncing })
   await waitFor(() => api.syncStatus === 'local')
   expect(api.activeId).toBe('b')
   expect(api.rows.at(-1)?.description).toBe('B pending entry')
   expect((await getCachedBook(session.email, 'b'))?.dirty).toBe(true)
+})
+
+test('opens a cached book with an expired token and renews access on Sync', async () => {
+  await act(async () => { await api.selectBook('a') })
+  const token = vi.mocked(ensureFreshToken)
+  token.mockClear()
+  let renewed = false
+  token.mockImplementation(async (options) => {
+    if (options?.interactive) renewed = true
+    if (renewed) return session
+    throw new AuthExpiredError()
+  })
+  await act(async () => { api.closeBook(); await api.selectBook('a') })
+  expect(api.rows[0].description).toBe('a')
+  expect(api.authExpired).toBe(true)
+  expect(token.mock.calls).toEqual([[]])
+  await act(async () => {
+    await api.addEntry({ description: 'Local entry', amount: 10, kind: 'in' })
+    await api.sync()
+  })
+  expect(token).toHaveBeenCalledWith({ interactive: true })
+  expect(uploadBook).toHaveBeenCalledTimes(1)
+  expect(api.authExpired).toBe(false)
+})
+
+test('reuses a stored Google token until expiry or rejection', async () => {
+  const auth = await vi.importActual<typeof import('../src/auth/googleAuth')>('../src/auth/googleAuth')
+  const stored = { ...session, expiresAt: Date.now() + 30_000 }
+  localStorage.setItem('smartcb.session.v2', JSON.stringify(stored))
+  await expect(auth.ensureFreshToken()).resolves.toEqual(stored)
+  auth.expireAccessToken('older-token')
+  await expect(auth.ensureFreshToken()).resolves.toEqual(stored)
+  auth.expireAccessToken(stored.accessToken)
+  expect(auth.getSession()?.email).toBe(stored.email)
+  await expect(auth.ensureFreshToken()).rejects.toBeInstanceOf(AuthExpiredError)
 })
 
 test('closing a book invalidates pending loads and never reopens it', async () => {

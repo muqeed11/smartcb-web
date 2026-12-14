@@ -100,7 +100,7 @@ function SignedInApp({ session, onLogout, onSwitchAccount, onSession }: SignedIn
         onAddEntry={book.addEntry}
         onUpdateLatest={book.updateLatest}
         onReconnect={handleReconnect}
-        onRetrySync={() => void book.retrySync()}
+        onSync={() => void book.sync()}
         onReload={() => void book.selectBook(activeId)}
         onLogout={onLogout}
         onSwitchAccount={onSwitchAccount}

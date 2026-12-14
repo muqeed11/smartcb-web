@@ -59,13 +59,18 @@ export function getSession(): Session | null {
   }
 }
 
-export function isTokenFresh(session: Session, skewMs = 60_000): boolean {
-  return Number.isFinite(session.expiresAt) && Date.now() + skewMs < session.expiresAt
+export function isTokenFresh(session: Session): boolean {
+  return Number.isFinite(session.expiresAt) && Date.now() < session.expiresAt
 }
 
 function saveSession(session: Session): void {
   localStorage.setItem(SESSION_KEY, JSON.stringify(session))
   localStorage.removeItem(LEGACY_SESSION_KEY)
+}
+
+export function expireAccessToken(accessToken: string): void {
+  const session = getSession()
+  if (session?.accessToken === accessToken) saveSession({ ...session, expiresAt: 0 })
 }
 
 export function clearSession(): void {
@@ -88,7 +93,10 @@ function loadGis(): Promise<void> {
     script.defer = true
     script.dataset.smartcbGis = '1'
     script.onload = () => resolve()
-    script.onerror = () => reject(new Error('Failed to load Google Sign-In'))
+    script.onerror = () => {
+      script.remove()
+      reject(new Error('Failed to load Google Sign-In'))
+    }
     document.head.appendChild(script)
   })
 }
@@ -153,20 +161,19 @@ function requestToken(prompt: TokenPrompt, hint?: string): Promise<GoogleTokenRe
 }
 
 let tokenRequest: Promise<Session> | null = null
-let restorePromise: Promise<Session | null> | null = null
 
 async function obtainSession(prompt: TokenPrompt, existing?: Session | null): Promise<Session> {
   if (tokenRequest) return tokenRequest
   tokenRequest = (async () => {
     const token = await requestToken(prompt, existing?.email)
     if (!token.access_token) throw new Error('No access token returned')
-    const profile = existing?.email
-      ? { email: existing.email, name: existing.name, picture: existing.picture }
-      : await fetchProfile(token.access_token)
+    const expiresAt = Date.now() + expiryMs(token.expires_in)
+    const profile = await fetchProfile(token.access_token)
+    if (existing && prompt === '' && profile.email !== existing.email) throw new AuthExpiredError()
     const session: Session = {
       ...profile,
       accessToken: token.access_token,
-      expiresAt: Date.now() + expiryMs(token.expires_in),
+      expiresAt,
     }
     saveSession(session)
     return session
@@ -177,21 +184,15 @@ async function obtainSession(prompt: TokenPrompt, existing?: Session | null): Pr
 }
 
 export async function signIn(prompt: Exclude<TokenPrompt, 'none'> = 'select_account'): Promise<Session> {
-  const session = await obtainSession(prompt, getSession())
-  restorePromise = Promise.resolve(session)
-  return session
+  return obtainSession(prompt, getSession())
 }
 
 export async function restoreSession(): Promise<Session | null> {
-  if (!restorePromise) {
-    restorePromise = Promise.resolve(getSession())
-  }
-  return restorePromise
+  return getSession()
 }
 
 export async function logout(): Promise<void> {
   const session = getSession()
-  restorePromise = null
   clearSession()
   if (session?.accessToken) {
     try {

@@ -1,3 +1,4 @@
+import { expireAccessToken } from '../auth/googleAuth'
 import { serializeWorkbook, type LedgerRow } from '../ledger/excel'
 
 const DRIVE = 'https://www.googleapis.com/drive/v3'
@@ -38,7 +39,10 @@ async function driveFetch(token: string, url: string, init: RequestInit = {}): P
   const headers = new Headers(init.headers)
   headers.set('Authorization', `Bearer ${token}`)
   const res = await fetch(url, { ...init, headers })
-  if (res.status === 401) throw new DriveAuthError()
+  if (res.status === 401) {
+    expireAccessToken(token)
+    throw new DriveAuthError()
+  }
   if (!res.ok) {
     const body = await res.text()
     throw new Error(body || `Drive request failed (${res.status})`)
