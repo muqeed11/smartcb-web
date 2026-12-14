@@ -390,7 +390,7 @@ select {
 .balance-head {
   display: flex;
   justify-content: space-between;
-  align-items: baseline;
+  align-items: center;
   gap: 12px;
 }
 
@@ -418,20 +418,6 @@ select {
 
 .balance-card .sync-error,
 .balance-card .sync-offline {
-  color: var(--expense);
-}
-
-.sync-synced {
-  color: var(--cash);
-}
-
-.sync-local,
-.sync-syncing {
-  color: #8a6a12;
-}
-
-.sync-error,
-.sync-offline {
   color: var(--expense);
 }
 

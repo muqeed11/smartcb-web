@@ -48,17 +48,16 @@ type ModalState =
 function syncLabel(status: SyncStatus): string {
   switch (status) {
     case 'local':
-      return 'Saved locally · ready to sync'
+      return 'Sync changes'
     case 'syncing':
-      return 'Syncing to Drive'
+      return 'Syncing…'
     case 'synced':
       return 'Synced'
     case 'offline':
-      return 'Drive unavailable'
     case 'error':
-      return 'Sync failed'
+      return 'Retry sync'
     default:
-      return 'Ready'
+      return 'Sync'
   }
 }
 
@@ -155,17 +154,18 @@ export function LedgerPage({
           <article className="balance-card">
             <div className="balance-head">
               <p>Current balance</p>
-              <p role="status" className={`sync sync-${syncStatus}`}>{syncLabel(syncStatus)}</p>
+              <div aria-live="polite">
+                <button
+                  type="button"
+                  className={`btn ghost compact sync sync-${syncStatus}`}
+                  onClick={onSync}
+                  disabled={loading || !sheetName || syncStatus === 'syncing' || syncStatus === 'synced'}
+                >
+                  {syncLabel(syncStatus)}
+                </button>
+              </div>
             </div>
             <h1>{money(totals.balance)}</h1>
-            <button
-              type="button"
-              className="btn ghost compact"
-              onClick={onSync}
-              disabled={loading || !sheetName || syncStatus === 'syncing'}
-            >
-              Sync
-            </button>
             {syncError ? <p className="form-error">{syncError}</p> : null}
           </article>
           <div className="summary-row">
